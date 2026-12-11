@@ -28,7 +28,11 @@ pub struct Config {
     pub poly: Poly,
     /// Cỡ chữ kết quả trên MeasureForm, % so với chuẩn (M = 100, L = 130, XL = 160)
     pub result_font_pct: u32,
+    /// Tự động Submit sau N phút kể từ khi đo xong vị trí cuối (0 = tắt)
+    pub auto_submit_min: u32,
 }
+
+pub const AUTO_SUBMIT_MAX: u32 = 120;
 
 pub const RESULT_FONT_MIN: u32 = 60;
 pub const RESULT_FONT_MAX: u32 = 250;
@@ -44,6 +48,7 @@ impl Default for Config {
             file_formats: vec![FileFormat::Default],
             poly: Poly::default(),
             result_font_pct: 100,
+            auto_submit_min: 0,
         }
     }
 }
@@ -62,6 +67,7 @@ impl Config {
         }
         // cài đặt cũ chưa có trường này -> serde(default) cho 100
         self.result_font_pct = self.result_font_pct.clamp(RESULT_FONT_MIN, RESULT_FONT_MAX);
+        self.auto_submit_min = self.auto_submit_min.min(AUTO_SUBMIT_MAX);
         self
     }
 

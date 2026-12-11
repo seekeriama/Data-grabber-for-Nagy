@@ -122,6 +122,8 @@ struct Measure {
     comm_error: Option<String>,
     confirm_remeasure: Option<usize>,
     confirm_exit: bool,
+    /// Thời điểm tự động Submit (đếm từ lúc đo xong vị trí cuối / lần đo gần nhất)
+    auto_deadline: Option<Instant>,
 }
 
 enum CalibDlg {
@@ -350,6 +352,7 @@ impl App {
             comm_error: None,
             confirm_remeasure: None,
             confirm_exit: false,
+            auto_deadline: None,
         });
     }
 
@@ -431,6 +434,28 @@ impl App {
                 if let Some(v) = nf {
                     self.set_result_font(v);
                 }
+                let auto_label = match self.cfg.auto_submit_min {
+                    0 => "Auto Submit: Off".to_string(),
+                    n => format!("Auto Submit: {n}m"),
+                };
+                ui.menu_button(small(&auto_label), |ui| {
+                    ui.label(small("Submit automatically N minutes after the last position is measured\n(if the operator has not pressed Submit). 0 = Off."));
+                    let mut on = self.cfg.auto_submit_min > 0;
+                    let mut n = if on { self.cfg.auto_submit_min } else { 5 };
+                    let mut changed = ui.checkbox(&mut on, small("Enable auto submit")).changed();
+                    ui.add_enabled_ui(on, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(small("N ="));
+                            changed |= ui
+                                .add(egui::DragValue::new(&mut n).range(1..=fpp::config::AUTO_SUBMIT_MAX).suffix(" min"))
+                                .changed();
+                        });
+                    });
+                    if changed {
+                        self.cfg.auto_submit_min = if on { n } else { 0 };
+                        self.save_cfg();
+                    }
+                });
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let conn_label = match &self.conn {
                         Conn::Ready { device, .. } => format!("Connected To: {}", device.label()),
@@ -743,7 +768,14 @@ impl App {
             let btn = |ui: &mut egui::Ui, s: &str, on: bool| ui.add_enabled_ui(on, |ui| ui.add_sized([176.0, 36.0], egui::Button::new(RichText::new(s).size(20.0)))).inner.clicked();
             exit = btn(ui, "Exit Measurement", !m.closing);
             ui.add_space(80.0);
-            submit = btn(ui, "Submit", m.submit && !m.closing);
+            let label = match m.auto_deadline {
+                Some(d) if m.submit && !m.closing => {
+                    let left = d.saturating_duration_since(Instant::now()).as_secs();
+                    format!("Submit {:02}:{:02}", left / 60, left % 60)
+                }
+                _ => "Submit".to_string(),
+            };
+            submit = btn(ui, &label, m.submit && !m.closing);
             if m.closing {
                 ui.spinner();
                 ui.label("Closing...");
@@ -984,6 +1016,7 @@ impl App {
         }
         // Sự kiện từ luồng đo
         let mut finished = false;
+        let mut auto_submit = false;
         if let Some(m) = &mut self.measure {
             while let Ok(e) = m.rx.try_recv() {
                 match e {
@@ -994,18 +1027,41 @@ impl App {
                         if !m.closing {
                             m.records.push(r)
                         }
+                        m.auto_deadline = None;
                     }
                     Evt::Record(Some(i), r) => {
                         if i < m.records.len() {
                             m.records[i] = r;
                         }
+                        m.auto_deadline = None; // đo lại -> đếm lại từ đầu
                     }
-                    Evt::SubmitEnabled(b) => m.submit = b,
+                    Evt::SubmitEnabled(b) => {
+                        m.submit = b;
+                        m.auto_deadline = None; // bắt đầu đếm lại từ lần đo xong này
+                    }
                     Evt::CommError(s) => m.comm_error = Some(s),
                 }
             }
+            // Tự động Submit: chỉ đếm khi đã đo xong, có kết quả, không có hộp thoại đang mở
+            let n = self.cfg.auto_submit_min;
+            let idle = m.submit && !m.closing && !m.records.is_empty() && m.confirm_remeasure.is_none() && !m.confirm_exit;
+            if n == 0 || !idle {
+                m.auto_deadline = None;
+            } else if m.auto_deadline.is_none() {
+                m.auto_deadline = Some(Instant::now() + Duration::from_secs(n as u64 * 60));
+            }
+            if m.auto_deadline.is_some_and(|d| Instant::now() >= d) {
+                m.auto_deadline = None;
+                auto_submit = true;
+            }
             if m.handle.as_ref().map(|h| h.is_finished()).unwrap_or(false) {
                 finished = true;
+            }
+        }
+        if auto_submit {
+            self.submit();
+            if let Some((note, false)) = &mut self.save_note {
+                *note = format!("Auto-submitted after {} min.\n{note}", self.cfg.auto_submit_min);
             }
         }
         if finished {
@@ -1165,6 +1221,9 @@ fn install_fonts(ctx: &egui::Context) {
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll_background();
+        if self.measure.as_ref().is_some_and(|m| m.auto_deadline.is_some()) {
+            ctx.request_repaint_after(Duration::from_millis(250)); // cập nhật đồng hồ đếm ngược
+        }
         let measuring = self.measure.is_some();
         if self.shown_measure != Some(measuring) {
             self.shown_measure = Some(measuring);
