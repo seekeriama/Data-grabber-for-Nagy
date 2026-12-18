@@ -136,6 +136,59 @@ pub fn nagy_block(save_dir: &Path, info: &RunInfo, records: &[Record], date: Nai
     })
 }
 
+/// Thông tin một lượt đo Gage R&R (chương trình FourPointProbe_GageRR).
+#[derive(Debug, Clone, PartialEq)]
+pub struct GageInfo {
+    pub line: String,
+    pub product: String,
+    pub operator: String,
+    pub group: u32,
+    pub repeat: u32,
+    pub samples: u32,
+    pub offset_nagy: f64,
+}
+
+pub const GAGERR_HEADER: &str =
+    "ProductLine,ProductType,Measurement time,Operator,Group,Repeat,Offset,Sample,Measurement";
+
+/// Khối CSV Gage R&R: file gagerr_yyyymmdd.csv, mỗi mẫu một dòng (dạng dài, nạp thẳng vào JMP:
+/// Sample = Part, Operator, Repeat). Không theo định dạng Default / ERS / Sequoia.
+pub fn gagerr_block(
+    save_dir: &Path,
+    g: &GageInfo,
+    records: &[Record],
+    date: NaiveDateTime,
+) -> Option<CsvBlock> {
+    if records.is_empty() {
+        return None;
+    }
+    let offset = fmt_num(g.offset_nagy);
+    let lines = records
+        .iter()
+        .enumerate()
+        .map(|(i, r)| {
+            format!(
+                "{},{},{},{},{},{},{},{},{}",
+                g.line,
+                g.product,
+                fmt_time(&r.time),
+                g.operator,
+                g.group,
+                g.repeat,
+                offset,
+                i + 1,
+                fmt_num(r.value)
+            )
+        })
+        .collect();
+    Some(CsvBlock {
+        dir: save_dir.to_path_buf(),
+        file_name: format!("gagerr_{}.csv", date.format("%Y%m%d")),
+        header: GAGERR_HEADER.into(),
+        lines,
+    })
+}
+
 /// Khối CSV 4-Point Probe (btnSubmit_Click của f4PPMeasure).
 /// Lượt có điểm "Not Stored" (Continuous, Gage R&R, Calibration) ghi vào thư mục Records.
 pub fn fpp_block(save_dir: &Path, records_dir: &Path, info: &RunInfo, records: &[Record], date: NaiveDateTime) -> Option<CsvBlock> {
@@ -393,5 +446,42 @@ mod tests {
         let (ps, warn) = PendingStore::load(store);
         assert!(ps.items.is_empty());
         assert!(warn.unwrap().contains("discarded"));
+    }
+    #[test]
+    fn gagerr_one_row_per_sample() {
+        let g = GageInfo {
+            line: "VG1".into(),
+            product: "TZ18".into(),
+            operator: "Nguyen Van A".into(),
+            group: 2,
+            repeat: 3,
+            samples: 3,
+            offset_nagy: -0.4,
+        };
+        let t = chrono::NaiveDate::from_ymd_opt(2026, 12, 18)
+            .unwrap()
+            .and_hms_opt(9, 5, 7)
+            .unwrap();
+        let recs: Vec<Record> = [17.5, 17.61, 17.7]
+            .iter()
+            .enumerate()
+            .map(|(i, v)| Record {
+                point: format!("Sample {}", i + 1),
+                ers: "Not Stored".into(),
+                value: *v,
+                time: t,
+            })
+            .collect();
+        let b = gagerr_block(Path::new("C:/Data"), &g, &recs, t).unwrap();
+        assert_eq!(b.file_name, "gagerr_20261218.csv");
+        assert_eq!(b.header, GAGERR_HEADER);
+        assert_eq!(b.lines.len(), 3);
+        assert_eq!(
+            b.lines[1],
+            format!("VG1,TZ18,{},Nguyen Van A,2,3,-0.4,2,17.61", fmt_time(&t))
+        );
+        // chỉ một file, không thêm tiền tố ERS / Sequoia
+        assert_eq!(b.targets(&[FileFormat::Default]).len(), 1);
+        assert!(gagerr_block(Path::new("C:/Data"), &g, &[], t).is_none());
     }
 }

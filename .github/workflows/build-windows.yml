@@ -43,6 +43,7 @@ jobs:
         run: |
           New-Item -ItemType Directory -Force dist | Out-Null
           Copy-Item target/release/FourPointProbe.exe dist/
+          Copy-Item target/release/FourPointProbe_GageRR.exe dist/
           Compress-Archive -Path dist/* -DestinationPath FourPointProbe-windows-x64.zip -Force
 
       - name: Tải lên Artifacts

@@ -7,13 +7,13 @@ use eframe::egui::{self, Color32, RichText};
 use fpp::catalog::{sample_size_index, Catalog, Device, NO_RUN_INFO_TESTS, SAMPLE_SIZES};
 use fpp::config::{Config, Poly};
 use fpp::connect::{self, Connected};
-use fpp::csvout::{fpp_block, nagy_block, FileFormat, PendingStore, Record, RunInfo};
+use fpp::csvout::{fpp_block, gagerr_block, nagy_block, FileFormat, GageInfo, PendingStore, Record, RunInfo};
 use fpp::engine::{self, Cmd, Evt, Session, Tone};
 use fpp::hostdata::{self, HostData};
 use fpp::link::Link;
 use fpp::secure::{MemoryStore, SecureStore};
 use std::sync::Arc;
-use fpp::util::{fmt_num, round2};
+use fpp::util::{ascii_name, fmt_num, round2};
 use std::path::PathBuf;
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::thread::JoinHandle;
@@ -106,6 +106,19 @@ struct Setup {
     items: Vec<(String, String)>,
     upper_spec: f64,
     host_rx: Option<Receiver<Result<HostData, String>>>,
+    // Gage R&R
+    operator: String,
+    group: String,
+    repeat: String,
+    n_samples: String,
+}
+
+/// Số mẫu tối đa trong một bộ Gage R&R
+const GAGE_MAX_SAMPLES: u32 = 100;
+const GAGE_TEST: &str = "Gage R and R";
+
+fn pos_int(s: &str) -> Option<u32> {
+    s.trim().parse::<u32>().ok().filter(|v| *v >= 1)
 }
 
 struct Measure {
@@ -122,6 +135,8 @@ struct Measure {
     comm_error: Option<String>,
     confirm_remeasure: Option<usize>,
     confirm_exit: bool,
+    /// Có giá trị khi đang đo Gage R&R
+    gage: Option<GageInfo>,
     /// Thời điểm tự động Submit (đếm từ lúc đo xong vị trí cuối / lần đo gần nhất)
     auto_deadline: Option<Instant>,
 }
@@ -150,10 +165,12 @@ struct App {
     shown_measure: Option<bool>,
     /// Giá trị đang chỉnh của thanh trượt cỡ chữ (Custom)
     font_custom: Option<u32>,
+    /// Chương trình Gage R&R (FourPointProbe_GageRR.exe)
+    gage: bool,
 }
 
 impl App {
-    fn new(cc: &eframe::CreationContext<'_>, simulate: Option<Device>) -> App {
+    fn new(cc: &eframe::CreationContext<'_>, simulate: Option<Device>, gage: bool) -> App {
         cc.egui_ctx.set_visuals(egui::Visuals::light());
         install_fonts(&cc.egui_ctx);
         // Chạy thử: cài đặt riêng trong bộ nhớ và ghi CSV vào thư mục tạm,
@@ -183,6 +200,7 @@ impl App {
             save_note: None,
             shown_measure: None,
             font_custom: None,
+            gage,
         };
         if !app.pending.items.is_empty() {
             app.save_note = Some((format!("{} CSV write(s) waiting from last session; retrying...", app.pending.items.len()), true));
@@ -238,7 +256,7 @@ impl App {
             self.save_cfg();
         }
         let allow = self.catalog.for_device(d).line(&line).map(|l| l.allow_host_data).unwrap_or(false);
-        if allow {
+        if allow && !self.gage {
             self.fetch_host_data();
         }
     }
@@ -294,6 +312,14 @@ impl App {
 
     fn can_begin(&self) -> bool {
         let s = &self.setup;
+        if self.gage {
+            return !s.line.is_empty()
+                && !s.product.is_empty()
+                && !s.operator.trim().is_empty()
+                && pos_int(&s.group).is_some()
+                && pos_int(&s.repeat).is_some()
+                && pos_int(&s.n_samples).is_some_and(|n| n <= GAGE_MAX_SAMPLES);
+        }
         let Some(t) = &s.test else { return false };
         if s.line.is_empty() || s.product.is_empty() || s.items.is_empty() {
             return false;
@@ -310,17 +336,31 @@ impl App {
         let Some(link) = link.take() else { return };
         let device = *device;
         let s = &self.setup;
+        let gage = self.gage.then(|| GageInfo {
+            line: s.line.clone(),
+            product: s.product.clone(),
+            operator: s.operator.trim().to_string(),
+            group: pos_int(&s.group).unwrap_or(1),
+            repeat: pos_int(&s.repeat).unwrap_or(1),
+            samples: pos_int(&s.n_samples).unwrap_or(1).min(GAGE_MAX_SAMPLES),
+            offset_nagy: self.cfg.offset_nagy,
+        });
+        // Gage R&R: N mẫu "Sample 1..N" thay cho 5 vị trí LE, LC, C, RC, RE
+        let items = match &gage {
+            Some(g) => (1..=g.samples).map(|i| (format!("Sample {i}"), "Not Stored".to_string())).collect(),
+            None => s.items.clone(),
+        };
         let session = Session {
             device,
             info: RunInfo {
                 line: s.line.clone(),
                 run_number: s.run_number.trim().to_string(),
                 run_minute: s.run_minute.trim().to_string(),
-                test_name: s.test.clone().unwrap_or_default(),
+                test_name: if gage.is_some() { GAGE_TEST.to_string() } else { s.test.clone().unwrap_or_default() },
                 offset_nagy: self.cfg.offset_nagy,
             },
-            items: s.items.clone(),
-            sample_size: s.sample_size,
+            items,
+            sample_size: if gage.is_some() { s.sample_size.or(Some(0)) } else { s.sample_size },
             upper_spec: s.upper_spec,
             poly: self.cfg.poly,
         };
@@ -334,7 +374,7 @@ impl App {
                 c.request_repaint();
             })
         });
-        if device == Device::Nagy {
+        if device == Device::Nagy && !self.gage {
             self.setup.run_minute.clear(); // bản gốc xóa Run Minute khi vào đo Nagy
         }
         self.save_note = None;
@@ -352,6 +392,7 @@ impl App {
             comm_error: None,
             confirm_remeasure: None,
             confirm_exit: false,
+            gage,
             auto_deadline: None,
         });
     }
@@ -359,12 +400,15 @@ impl App {
     fn submit(&mut self) {
         let Some(m) = &mut self.measure else { return };
         let now = chrono::Local::now().naive_local();
-        let block = match m.session.device {
-            Device::Nagy => nagy_block(&self.cfg.save_dir(), &m.session.info, &m.records, now),
-            Device::FourPoint => fpp_block(&self.cfg.save_dir(), &PathBuf::from(&self.cfg.records_path), &m.session.info, &m.records, now),
+        let block = match (&m.gage, m.session.device) {
+            (Some(g), _) => gagerr_block(&self.cfg.save_dir(), g, &m.records, now),
+            (None, Device::Nagy) => nagy_block(&self.cfg.save_dir(), &m.session.info, &m.records, now),
+            (None, Device::FourPoint) => fpp_block(&self.cfg.save_dir(), &PathBuf::from(&self.cfg.records_path), &m.session.info, &m.records, now),
         };
         if let Some(b) = block {
-            let (ok, failed) = self.pending.write_block(&b, &self.cfg.file_formats);
+            // Gage R&R chỉ ghi một file gagerr_yyyymmdd.csv (không thêm tiền tố ERS / Sequoia)
+            let formats = if m.gage.is_some() { vec![FileFormat::Default] } else { self.cfg.file_formats.clone() };
+            let (ok, failed) = self.pending.write_block(&b, &formats);
             let names = |v: Vec<PathBuf>| v.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join("\n");
             if failed.is_empty() {
                 self.save_note = Some((format!("Saved {} result(s) to:\n{}", m.records.len(), names(ok)), false));
@@ -404,7 +448,7 @@ impl App {
                         _ => CalibDlg::Poly { a: String::new(), b: String::new(), c: String::new(), low: String::new(), high: String::new(), password: String::new() },
                     });
                 }
-                ui.menu_button(small("CSV Format"), |ui| {
+                if !self.gage { ui.menu_button(small("CSV Format"), |ui| {
                     ui.label(small("File name format (choose 1 to 3):"));
                     for f in FileFormat::ALL {
                         let mut on = self.cfg.file_formats.contains(&f);
@@ -425,7 +469,7 @@ impl App {
                     ui.separator();
                     ui.label(RichText::new("Each result is written to every selected file.\nColumns are the same in all formats.").small());
                     ui.label(RichText::new("Three-Point- / Continuous- files get the same prefix.\n4-Point Probe (Keithley) keeps its original name: yyyymmdd.csv").small().weak());
-                });
+                }); }
                 let mut nf = None;
                 ui.menu_button(small("Result Font"), |ui| {
                     ui.label(small("Font size of results and live reading on the measurement screen:"));
@@ -535,6 +579,10 @@ impl App {
         }
         let d = self.device().unwrap();
         let dc = self.catalog.for_device(d).clone();
+        if self.gage {
+            self.gage_setup_ui(ui, ctx, &dc);
+            return;
+        }
         let mut new_line = None;
         let mut new_product = None;
         let mut new_test = None;
@@ -662,6 +710,191 @@ impl App {
         }
     }
 
+    /// Setup Screen của chương trình Gage R&R: không có Run Number / Run Minute / danh sách test.
+    /// Hàng 1: Line Code | Operator Name | Group | Repeat
+    /// Hàng 2: Product Type | Number of Samples | Sample Size
+    /// Hàng 3: tóm tắt lượt đo | Clear Entries / Begin Test
+    fn gage_setup_ui(
+        &mut self,
+        ui: &mut egui::Ui,
+        ctx: &egui::Context,
+        dc: &fpp::catalog::DeviceCatalog,
+    ) {
+        const C1: f32 = 160.0;
+        const C2: f32 = 280.0;
+        const C3: f32 = 145.0;
+        const C4: f32 = 145.0;
+        const GAP: f32 = 16.0;
+        let lbl = |s: &str| RichText::new(s).size(24.0);
+        let val = |s: &str| RichText::new(if s.is_empty() { " " } else { s }).size(24.0);
+        let val_font = egui::FontId::proportional(24.0);
+        let num_edit = |ui: &mut egui::Ui, v: &mut String, w: f32| {
+            let r = ui.add(
+                egui::TextEdit::singleline(v)
+                    .desired_width(w)
+                    .horizontal_align(egui::Align::Center)
+                    .font(egui::FontId::proportional(24.0)),
+            );
+            if r.changed() {
+                v.retain(|c| c.is_ascii_digit());
+                v.truncate(3);
+            }
+        };
+        let mut new_line = None;
+        let mut new_product = None;
+
+        ui.horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing.x = GAP;
+            ui.vertical(|ui| {
+                ui.set_width(C1);
+                ui.label(lbl("Line Code"));
+                egui::ComboBox::from_id_salt("line")
+                    .width(C1 - 10.0)
+                    .height(300.0)
+                    .selected_text(val(&self.setup.line))
+                    .show_ui(ui, |ui| {
+                        for l in &dc.lines {
+                            if ui
+                                .selectable_label(self.setup.line == l.name, val(&l.name))
+                                .clicked()
+                            {
+                                new_line = Some(l.name.clone());
+                            }
+                        }
+                    });
+            });
+            ui.vertical(|ui| {
+                ui.set_width(C2);
+                ui.label(lbl("Operator Name"));
+                let r = ui.add(
+                    egui::TextEdit::singleline(&mut self.setup.operator)
+                        .desired_width(C2)
+                        .font(val_font.clone())
+                        .hint_text("no accents"),
+                );
+                if r.changed() {
+                    // không dấu: tự bỏ dấu tiếng Việt và ký tự lạ (dấu phẩy...)
+                    let clean = ascii_name(&self.setup.operator);
+                    if clean != self.setup.operator {
+                        self.setup.operator = clean;
+                    }
+                    self.setup.operator.truncate(40);
+                }
+            });
+            ui.vertical(|ui| {
+                ui.set_width(C3);
+                ui.label(lbl("Group"));
+                num_edit(ui, &mut self.setup.group, C3);
+            });
+            ui.vertical(|ui| {
+                ui.set_width(C4);
+                ui.label(lbl("Repeat"));
+                num_edit(ui, &mut self.setup.repeat, C4);
+            });
+        });
+        ui.add_space(8.0);
+
+        ui.horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing.x = GAP;
+            ui.vertical(|ui| {
+                ui.set_width(C1);
+                ui.label(lbl("Product Type"));
+                egui::ComboBox::from_id_salt("product")
+                    .width(C1 - 10.0)
+                    .height(300.0)
+                    .selected_text(val(&self.setup.product))
+                    .show_ui(ui, |ui| {
+                        for p in &dc.products {
+                            if ui
+                                .selectable_label(self.setup.product == p.name, val(&p.name))
+                                .clicked()
+                            {
+                                new_product = Some(p.name.clone());
+                            }
+                        }
+                    });
+            });
+            ui.vertical(|ui| {
+                ui.set_width(C2);
+                ui.label(lbl("Number of Samples"));
+                num_edit(ui, &mut self.setup.n_samples, 120.0);
+            });
+            ui.vertical(|ui| {
+                ui.set_width(C3 + GAP + C4);
+                ui.label(lbl("Sample Size"));
+                let cur = self
+                    .setup
+                    .sample_size
+                    .and_then(|i| SAMPLE_SIZES.get(i))
+                    .map(|x| x.0)
+                    .unwrap_or("");
+                egui::ComboBox::from_id_salt("ssize")
+                    .width(C3 + GAP + C4 - 10.0)
+                    .selected_text(val(cur))
+                    .show_ui(ui, |ui| {
+                        for (i, (n, _)) in SAMPLE_SIZES.iter().enumerate() {
+                            ui.selectable_value(&mut self.setup.sample_size, Some(i), val(n));
+                        }
+                    });
+            });
+        });
+        ui.add_space(12.0);
+
+        let can_begin = self.can_begin();
+        let mut clear = false;
+        let mut begin = false;
+        ui.horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing.x = GAP;
+            let box_w = C1 + GAP + C2;
+            egui::Frame::new().fill(Color32::WHITE).stroke(egui::Stroke::new(1.0_f32, Color32::from_gray(160))).inner_margin(8).show(ui, |ui| {
+                ui.set_width(box_w - 16.0);
+                ui.set_height(106.0);
+                let s = &self.setup;
+                let n = pos_int(&s.n_samples);
+                let msg = match n {
+                    Some(n) if n > GAGE_MAX_SAMPLES => format!("Number of Samples: maximum {GAGE_MAX_SAMPLES}."),
+                    Some(n) => format!(
+                        "Gage R&R: measure Sample 1 .. Sample {n}\nthen Submit.\nFile: gagerr_{}.csv",
+                        chrono::Local::now().format("%Y%m%d")
+                    ),
+                    None => "Enter Operator Name, Group, Repeat\nand Number of Samples.".to_string(),
+                };
+                ui.label(RichText::new(msg).size(18.0).color(Color32::BLACK));
+            });
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 6.0;
+                let big = |ui: &mut egui::Ui, s: &str, on: bool| {
+                    ui.add_enabled_ui(on, |ui| ui.add_sized([C3 + GAP + C4, 36.0], egui::Button::new(RichText::new(s).size(22.0)))).inner.clicked()
+                };
+                clear = big(ui, "Clear Entries", true);
+                begin = big(ui, "Begin Test", can_begin);
+            });
+        });
+
+        if let Some(l) = new_line {
+            self.set_line(l);
+        }
+        if let Some(p) = new_product {
+            // Gage R&R không dùng danh sách test; chỉ cần sản phẩm (giới hạn trên để nhận biết
+            // đầu đo 4PP đã đặt xuống) và cỡ mẫu
+            self.setup.upper_spec = dc.product(&p).map(|x| x.spec_upper).unwrap_or(0.0);
+            self.setup.product = p;
+            if self.setup.sample_size.is_none() {
+                self.setup.sample_size = Some(0);
+            }
+        }
+        if clear {
+            let line = self.setup.line.clone();
+            self.setup = Setup {
+                line,
+                ..Default::default()
+            };
+        }
+        if begin {
+            self.begin_test(ctx);
+        }
+    }
+
     /// Màn hình đo (MeasureForm) theo bố cục bản cũ: kết quả bên trái; thông tin, số đo trực tiếp
     /// và biểu đồ bên phải; Exit Measurement / Submit ở dưới.
     fn result_scale(&self) -> f32 {
@@ -724,7 +957,7 @@ impl App {
                 egui::Frame::new().fill(live_bg).inner_margin(egui::Margin::symmetric(16, 8)).show(ui, |ui| {
                     ui.set_width(right_w - 32.0);
                     ui.horizontal(|ui| {
-                        ui.label(mono(&m.session.info.test_name, 28.0));
+                        ui.label(mono(if m.gage.is_some() { "Gage R&R" } else { &m.session.info.test_name }, 28.0));
                         if m.session.device == Device::Nagy {
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                 ui.add_space(40.0);
@@ -733,7 +966,11 @@ impl App {
                         }
                     });
                     ui.horizontal(|ui| {
-                        ui.label(mono(&format!("Sample Minute {}", m.session.info.run_minute), 22.0));
+                        let line2 = match &m.gage {
+                            Some(g) => format!("{}  G{}  R{}", g.operator, g.group, g.repeat),
+                            None => format!("Sample Minute {}", m.session.info.run_minute),
+                        };
+                        ui.label(mono(&line2, 22.0));
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             let (fg, bg) = tone_colors(m.status.1);
                             egui::Frame::new().fill(bg).inner_margin(egui::Margin::symmetric(4, 1)).show(ui, |ui| {
@@ -1229,13 +1466,15 @@ impl eframe::App for App {
             self.shown_measure = Some(measuring);
             let sim = if self.simulate.is_some() { " (SIMULATION)" } else { "" };
             let (size, title) = if measuring {
-                (measure_size(self.result_scale()), format!("MeasureForm{sim}"))
+                let g = if self.gage { "Gage R&R - " } else { "" };
+                (measure_size(self.result_scale()), format!("{g}MeasureForm{sim}"))
             } else {
                 let t = match self.device().unwrap_or(self.cfg.device) {
                     Device::Nagy => "Nagy Setup Screen",
                     Device::FourPoint => "4-Point Probe Setup Screen",
                 };
-                (SETUP_SIZE, format!("{t}{sim}"))
+                let g = if self.gage { "Gage R&R - " } else { "" };
+                (SETUP_SIZE, format!("{g}{t}{sim}"))
             };
             ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(size[0], size[1])));
             ctx.send_viewport_cmd(egui::ViewportCommand::Title(title));
@@ -1286,16 +1525,23 @@ impl eframe::App for App {
     }
 }
 
+#[allow(dead_code)]
 fn main() -> eframe::Result<()> {
+    app_main(false)
+}
+
+/// Dùng chung cho FourPointProbe.exe (đo online) và FourPointProbe_GageRR.exe (gage = true).
+pub fn app_main(gage: bool) -> eframe::Result<()> {
     let args: Vec<String> = std::env::args().collect();
     let simulate = args.iter().position(|a| a == "--simulate").map(|i| match args.get(i + 1).map(|s| s.to_ascii_lowercase()) {
         Some(s) if s == "nagy" => Device::Nagy,
         _ => Device::FourPoint,
     });
-    let title = if simulate.is_some() { "FourPointProbe (SIMULATION)" } else { "FourPointProbe" };
+    let name = if gage { "FourPointProbe Gage R&R" } else { "FourPointProbe" };
+    let title = if simulate.is_some() { format!("{name} (SIMULATION)") } else { name.to_string() };
     let opts = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default().with_inner_size(SETUP_SIZE).with_min_inner_size([760.0, 380.0]).with_title(title),
+        viewport: egui::ViewportBuilder::default().with_inner_size(SETUP_SIZE).with_min_inner_size([760.0, 380.0]).with_title(title.clone()),
         ..Default::default()
     };
-    eframe::run_native(title, opts, Box::new(move |cc| Ok(Box::new(App::new(cc, simulate)))))
+    eframe::run_native(&title, opts, Box::new(move |cc| Ok(Box::new(App::new(cc, simulate, gage)))))
 }

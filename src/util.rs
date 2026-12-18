@@ -104,6 +104,36 @@ pub fn round2(v: f64) -> f64 {
     (v * 100.0).round() / 100.0
 }
 
+/// Tên người vận hành không dấu: bỏ dấu tiếng Việt (Nguyễn Văn Đức -> Nguyen Van Duc),
+/// chỉ giữ chữ, số, khoảng trắng, dấu chấm, gạch nối, gạch dưới (không có dấu phẩy để không vỡ CSV).
+pub fn ascii_name(s: &str) -> String {
+    const MAP: [(&str, char); 14] = [
+        ("àáảãạăằắẳẵặâầấẩẫậ", 'a'),
+        ("ÀÁẢÃẠĂẰẮẲẴẶÂẦẤẨẪẬ", 'A'),
+        ("èéẻẽẹêềếểễệ", 'e'),
+        ("ÈÉẺẼẸÊỀẾỂỄỆ", 'E'),
+        ("ìíỉĩị", 'i'),
+        ("ÌÍỈĨỊ", 'I'),
+        ("òóỏõọôồốổỗộơờớởỡợ", 'o'),
+        ("ÒÓỎÕỌÔỒỐỔỖỘƠỜỚỞỠỢ", 'O'),
+        ("ùúủũụưừứửữự", 'u'),
+        ("ÙÚỦŨỤƯỪỨỬỮỰ", 'U'),
+        ("ỳýỷỹỵ", 'y'),
+        ("ỲÝỶỸỴ", 'Y'),
+        ("đ", 'd'),
+        ("Đ", 'D'),
+    ];
+    s.chars()
+        .map(|c| {
+            MAP.iter()
+                .find(|(set, _)| set.contains(c))
+                .map(|(_, b)| *b)
+                .unwrap_or(c)
+        })
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, ' ' | '.' | '-' | '_'))
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -147,5 +177,11 @@ mod tests {
         assert_eq!(fmt_ohms_si(4532.6), "4.53 kOhms");
         assert_eq!(fmt_ohms_si(0.0123), "12.3 mOhms");
         assert_eq!(fmt_ohms_si(9.91e37), "OVERFLOW");
+    }
+    #[test]
+    fn ascii_name_strips_vietnamese() {
+        assert_eq!(ascii_name("Nguyễn Văn Đức"), "Nguyen Van Duc");
+        assert_eq!(ascii_name("Trần Thị Hồng, ca 2"), "Tran Thi Hong ca 2");
+        assert_eq!(ascii_name("Lê_Phước-Luông."), "Le_Phuoc-Luong.");
     }
 }

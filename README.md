@@ -102,3 +102,16 @@ HKEY_CURRENT_USER\Software\Pilkington\FourPointProbe   (giá trị Settings, Pen
 cargo test
 ```
 26 bài kiểm thử: đọc số kiểu VB, định dạng CSV và tên file 3 định dạng, ghi bù khi file bị khóa, giao thức Keithley / Nagy, và toàn bộ vòng đo với máy giả lập (đo lại, offset, Continuous, lỗi hồi quy).
+
+## FourPointProbe_GageRR.exe (đo mẫu Gage R&R)
+
+Chương trình thứ hai, build cùng lúc từ cùng mã nguồn (`src/gagerr.rs`), nên mọi chức năng chung (Offset có mật khẩu, Auto Submit, cỡ chữ kết quả, đo lại khi bấm vào kết quả, ghi bù khi file đang mở) giống hệt bản đo online và dùng chung cài đặt.
+
+Khác biệt:
+- Setup Screen không có Run Number, Run Minute và danh sách test (3 Points / 5 Points).
+- Thêm **Operator Name** (tự bỏ dấu tiếng Việt, ví dụ `Nguyễn Văn Đức` → `Nguyen Van Duc`; không nhận dấu phẩy), **Group**, **Repeat**, **Number of Samples** (chỉ nhận số, 1–100).
+- Màn hình đo: lần lượt `Sample 1 … Sample N` thay cho LE, LC, C, RC, RE; đủ N mẫu mới bấm được Submit.
+- Kết quả ghi vào `gagerr_yyyymmdd.csv` trong Save Folder (không theo Default / ERS / Sequoia), mỗi mẫu một dòng:
+  `ProductLine,ProductType,Measurement time,Operator,Group,Repeat,Offset,Sample,Measurement`
+  — dạng này nạp thẳng vào JMP: Sample = Part, Operator, Repeat.
+- Sau khi Submit, các ô vẫn giữ nguyên để đo lượt tiếp theo (chỉ cần đổi Repeat hoặc Operator).

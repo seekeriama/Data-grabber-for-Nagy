@@ -186,3 +186,20 @@ fn fpp_poly_and_remeasure_after_complete() {
     let link = h.stop();
     drop(link);
 }
+
+/// Nhánh Gage R&R: N mẫu "Sample 1..N" (ở đây 7), test "Gage R and R", đo bằng 4PP.
+#[test]
+fn fpp_gage_rr_n_samples() {
+    let truth = vec![45.2, 45.6, 45.9, 45.4, 45.1, 45.3, 45.7];
+    let link = FakeKeithley::new(truth.clone());
+    let mut s = session(Device::FourPoint, "T155", "5 Points", 0.0);
+    s.info.test_name = "Gage R and R".into();
+    s.items = (1..=7).map(|i| (format!("Sample {i}"), "Not Stored".to_string())).collect();
+    let mut h = Harness::start(s, Box::new(link));
+    h.pump_until("7 records", |h| h.records.len() == 7 && h.submit);
+    assert_eq!(h.records[6].point, "Sample 7");
+    for (r, t) in h.records.iter().zip(&truth) {
+        assert!((r.value - t * 0.9981).abs() / t < 0.003, "{} vs {}", r.value, t);
+    }
+    let _ = h.stop();
+}

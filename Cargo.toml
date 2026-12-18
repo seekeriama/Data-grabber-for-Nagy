@@ -12,6 +12,11 @@ path = "src/lib.rs"
 name = "FourPointProbe"
 path = "src/main.rs"
 
+# Nhánh đo mẫu Gage R&R (cùng mã nguồn, khác màn hình Setup và file gagerr_yyyymmdd.csv)
+[[bin]]
+name = "FourPointProbe_GageRR"
+path = "src/gagerr.rs"
+
 [dependencies]
 eframe = { version = "0.31", default-features = false, features = ["default_fonts", "glow", "wayland", "x11"] }
 serialport = { version = "4", default-features = false }
